@@ -223,6 +223,24 @@ class SubfolderStore:
                 out.add(f"{name}:{port}")
         return sorted(out)
 
+    def open_tcp_targets(self):
+        """(ips, ports) for the vuln-phase -sV/-sC re-scan: IPv4 addresses with
+        at least one open TCP port, and the sorted union of those open ports.
+        Lets the enrichment scan touch only the ports earlier scan-phase runs
+        already found open, instead of re-scanning everything. IPv6 is left out
+        (as in http_candidates). Both empty if the db doesn't exist yet."""
+        if not self.path.exists():
+            return [], []
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT i.address, p.port FROM ports p "
+                "JOIN ips i ON i.id = p.ip_id "
+                "WHERE p.proto='tcp' AND p.state LIKE 'open%' "
+                "AND i.version = 4").fetchall()
+        ips = sorted({r[0] for r in rows})
+        ports = sorted({r[1] for r in rows})
+        return ips, ports
+
     def upsert(self, records, tool, when=None):
         """Insert or update the intermediate `records` under provenance `tool`.
         Returns the number of entity rows touched."""

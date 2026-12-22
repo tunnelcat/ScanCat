@@ -18,6 +18,9 @@ class NucleiBase(BaseModule):
     async def run(self, key, display, proj, sub, lock):
         display.stub(key)
 
+    def command_preview(self, proj):
+        return "(stub - not implemented yet)"
+
 
 class NucleiWebModule(NucleiBase):
     name = "nuclei-web"

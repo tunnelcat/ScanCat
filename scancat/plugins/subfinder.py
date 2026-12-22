@@ -20,6 +20,10 @@ class SubfinderModule(BaseModule):
                 "-oJ", "-o", str(module_dir / "subfinder-out.json")]
         return [Command(argv)]
 
+    def command_preview(self, proj):
+        return ("subfinder -silent -nc -all -dL <in-scope domains> "
+                "-oJ -o subfinder-out.json")
+
     def emit(self, line):
         # subfinder streams one JSON object per discovered subdomain; surface
         # just the host. A line that isn't JSON is the tool's own output (e.g.

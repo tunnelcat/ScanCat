@@ -40,6 +40,11 @@ class DnsxModule(BaseModule):
         argv += [f"-{t}" for t in QUERY_TYPES]
         return [Command(argv)]
 
+    def command_preview(self, proj):
+        qtypes = " ".join(f"-{t}" for t in QUERY_TYPES)
+        return ("dnsx -l <in-scope domains + discovered hosts> -silent -resp "
+                f"-nc -json -or -o dnsx-out.json {qtypes}")
+
     def emit(self, line):
         # dnsx streams one JSON object per resolved host; render it as a single
         # readable line: the host followed by each record type it answered with.

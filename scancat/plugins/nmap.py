@@ -6,10 +6,15 @@ modules. All modes share one `nmap/` working dir under the subfolder; each
 writes its own <mode>.{targets,excludes} inputs and, via -oA, its own
 <mode>.{nmap,gnmap,xml} outputs there.
 
+Scan-phase modes focus solely on port discovery (no -sV/-sC); service and
+default-script detection is split into the vuln-phase nmap-tcp-known-sVC mode,
+which re-scans only the ports earlier scans found open (read from scancat.db).
+
 Targets come from the subfolder's *scan* scope: in-scope entries -> targets,
-exclusions -> excludes. IP ranges (a.b.c.d-a.b.c.d) are rewritten into nmap's
-octet-range notation (10.1-2.3-4.5-6) rather than a pile of CIDRs, which is
-exact and far more readable; IPv6 ranges fall back to CIDR summarization.
+exclusions -> excludes (nmap-tcp-known-sVC is the exception - its targets are
+the open-port IPs from scancat.db). IP ranges (a.b.c.d-a.b.c.d) are rewritten
+into nmap's octet-range notation (10.1-2.3-4.5-6) rather than a pile of CIDRs,
+which is exact and far more readable; IPv6 ranges fall back to CIDR summarization.
 
 Raw scans (-sS/-sU/-O/...) need root: when a selected mode requires it and we
 aren't root, scancat primes sudo before the run (see scancat.main) and each such
@@ -21,6 +26,7 @@ store upserts like any other module output.
 """
 import ipaddress
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -30,58 +36,101 @@ from .base import BaseModule, Command, normalize_host
 from ..store import SubfolderStore
 
 # Applied to every preset mode; the custom mode overrides them with its own.
-GLOBAL_FLAGS = ["-vv", "--resolve-all", "--unique"]
+# --min-rate floors the send rate so scans don't crawl on slow targets.
+GLOBAL_FLAGS = ["-vv", "--resolve-all", "--unique", "--min-rate", "5000"]
 
-# Options nmap only understands from 7.90 on. An older binary rejects an
-# unknown option and exits before scanning anything, so these are probed once
-# against the installed nmap and dropped when unsupported (see _flag_supported).
-OPTIONAL_FLAGS = ("--resolve-all", "--unique")
+# An nmap that doesn't know an option rejects it and exits before scanning
+# anything, so a mode's flags are checked against the installed binary first
+# (see usable_flags). Older builds are the usual reason - --resolve-all and
+# --unique need 7.90+ - but custom flags with a typo land here too.
+# The separator class must exclude '-', or it eats the option's own dashes.
+_RE_UNRECOGNIZED = re.compile(
+    r"(?i)(?:unrecognized|unrecognised|unknown|invalid|illegal) option\b[^\w-]*"
+    r"(--?[A-Za-z0-9][\w-]*)")
 
-# sudo declining to run (no cached credentials, user not a sudoer). Tells the
-# probe below its non-zero exit came from sudo rather than from nmap.
-_RE_SUDO_REFUSED = re.compile(r"(?i)^sudo:", re.M)
+# Each pass drops one flag and re-checks; the bound just stops a pathological
+# nmap from looping. Modes only carry a handful of flags anyway.
+_MAX_FLAG_DROPS = 5
 
-_flag_support = {}
+_flag_cache = {}
 
 
-def _flag_supported(flag, prefix=()):
-    """True if the nmap that will actually run accepts `flag`.
+def usable_flags(flags, prefix=()):
+    """Return (kept, dropped): `flags` with any option this nmap doesn't
+    recognize removed.
 
-    `nmap -h` doesn't list these options even on versions that support them, so
-    ask nmap itself: a list scan (-sL -n sends no packets and does no DNS)
-    exits 0 on a known flag and non-zero on an unrecognized one.
+    Asks nmap itself, because `nmap -h` doesn't list every option it accepts.
+    The whole flag set is checked in one go against `-iL /dev/null`: with no
+    targets nmap still parses its arguments, then exits 0 having sent nothing.
+    (A list scan would be wrong here - -sL refuses to combine with a scan type
+    or a port spec, so it reports perfectly good flags like -p- and
+    --defeat-rst-ratelimit as broken.)
 
-    `prefix` is the launcher the real command uses (["sudo", "-n"] for the raw
-    scan modes). Probing through it matters: sudo resolves the binary via its
-    own secure_path, so `sudo nmap` can be a different, older build than the
-    `nmap` first on your PATH - probe the wrong one and the scan still dies on
-    the flag. If sudo itself refuses (creds not primed) we learn nothing about
-    nmap, so that falls back to probing directly. Cached per (prefix, flag);
-    when the probe can't run at all the flag is dropped, which costs a flag
-    rather than the whole scan."""
-    key = (tuple(prefix), flag)
-    if key not in _flag_support:
+    Only an "unrecognized option" message causes a drop. Any other failure -
+    sudo refusing, -sS without root, a missing binary - tells us nothing about
+    the flags, so they're left alone and the real run reports the problem.
+
+    `prefix` is the launcher the command will use (["sudo", "-n"] for raw scan
+    modes). Probing through it matters: sudo resolves the binary via its own
+    secure_path, so `sudo nmap` can be an older build than the `nmap` first on
+    your PATH. Cached per (prefix, flags)."""
+    key = (tuple(prefix), tuple(flags))
+    if key in _flag_cache:
+        return _flag_cache[key]
+
+    kept, dropped = list(flags), []
+    for _ in range(_MAX_FLAG_DROPS):
         try:
             proc = subprocess.run(
-                list(prefix) + ["nmap", flag, "-sL", "-n", "127.0.0.1"],
-                capture_output=True, text=True, timeout=10)
-            out = (proc.stdout or "") + (proc.stderr or "")
-            if proc.returncode != 0 and prefix and _RE_SUDO_REFUSED.search(out):
-                return _flag_supported(flag)     # sudo's problem, not nmap's
-            _flag_support[key] = proc.returncode == 0
+                list(prefix) + ["nmap"] + kept + ["-iL", os.devnull],
+                capture_output=True, text=True, timeout=30)
         except (OSError, subprocess.SubprocessError):
-            _flag_support[key] = False
-    return _flag_support[key]
+            break                       # can't tell; let the real run speak
+        if proc.returncode == 0:
+            break
+        m = _RE_UNRECOGNIZED.search((proc.stdout or "") + (proc.stderr or ""))
+        if not m or m.group(1) not in kept:
+            break                       # failed for some other reason
+        bad = kept.index(m.group(1))
+        # Take the flag's value with it, or nmap would read the orphan as a
+        # target. Our argv only holds flags and their values (targets arrive
+        # via -iL), so a following non-dash token always belongs to the flag.
+        end = bad + 1
+        if end < len(kept) and not kept[end].startswith("-"):
+            end += 1
+        dropped += kept[bad:end]
+        del kept[bad:end]
+
+    _flag_cache[key] = (kept, dropped)
+    return _flag_cache[key]
 
 
 # Lines worth surfacing live from nmap's -vv firehose (see NmapBase.emit).
 _RE_PORT = re.compile(r"Discovered open port (\d+)/(\w+) on (\S+)")
-# A port row from the per-host report table, e.g. (-vv adds the REASON column)
+# nmap's REASON column vocabulary (portreasons.cc). The column only appears
+# with --reason, which -vv implies - so a mode that sets its own flags without
+# -vv (nmap-custom) has no REASON at all. Matching the reason against this list
+# instead of "any token" is what lets it be optional: without it, a version
+# banner gets eaten as the reason and the real version is reported short
+# ("OpenSSH 8.9p1" read as "8.9p1"). An unlisted reason just falls through to
+# the version group, the same as before.
+_REASONS = (
+    "syn-ack", "syn", "split-handshake-syn", "conn-refused", "proto-refused",
+    "reset", "no-response", "unknown-response", "localhost-response",
+    "script-set", "user-set", "arp-response", "nd-response", "tcp-response",
+    "udp-response", "sctp-init-ack", "sctp-abort", "echo-reply", "perm-denied",
+    "no-route", "beyond-scope", "reject-route", "fragmentation-required",
+    "source-quench", "time-exceeded", "param-problem", "admin-prohibited",
+    "host-prohibited", "net-prohibited", "dest-unreach", "host-unreach",
+    "net-unreach", "proto-unreach", "port-unreach",
+)
+# A port row from the per-host report table, e.g.
 #   "22/tcp open ssh syn-ack ttl 64 OpenSSH 6.6.1p1 Ubuntu"  ->  port/proto/
 # state/service/version. The reason token (+ optional "ttl N") is matched but
 # dropped. Printed as each host completes, carrying the -sV/-sC detail.
 _RE_PORTLINE = re.compile(
-    r"^(\d+)/(tcp|udp|sctp)\s+(\S+)\s+(\S+)\s+\S+(?:\s+ttl\s+\d+)?"
+    r"^(\d+)/(tcp|udp|sctp)\s+(\S+)\s+(\S+)"
+    r"(?:\s+(?:" + "|".join(_REASONS) + r")(?:\s+ttl\s+\d+)?)?"
     r"(?:\s+(.*\S))?\s*$")
 _RE_REPORT = re.compile(r"Nmap scan report for (.+)")
 _RE_HOST_UP = re.compile(r"Host is up(?:, received (\S+))?")
@@ -235,22 +284,26 @@ class NmapBase(BaseModule):
         return []
 
     def nmap_flags(self):
-        # Filter the whole list, so a custom mode asking for e.g. --unique on an
-        # old nmap is handled the same way as the global flags. Probe through
-        # the same launcher build() will use, or we may test a different binary
-        # than the one that runs.
+        # Check the whole set, so a custom mode's typo is handled like an old
+        # nmap missing --unique. Probe through the same launcher build() uses,
+        # or we may test a different binary than the one that runs.
         flags = (GLOBAL_FLAGS if self.use_global else []) + list(self.flags)
-        prefix = self.launcher()
-        kept = [f for f in flags
-                if f not in OPTIONAL_FLAGS or _flag_supported(f, prefix)]
-        dropped = [f for f in flags if f not in kept]
+        kept, dropped = usable_flags(flags, self.launcher())
         if dropped:
-            self.notice(f"[!] this nmap doesn't support {' '.join(dropped)}; "
+            self.notice(f"[!] this nmap doesn't recognize {' '.join(dropped)}; "
                         "running without it")
         return kept
 
     def requires_root(self):
         return needs_root(self.flags)
+
+    def command_preview(self, proj):
+        # Mirror of build()'s argv: the configured flags (unprobed - the real
+        # run drops any this nmap doesn't know) with placeholders for the
+        # scope-derived target/output paths. "sudo -n" shown when root's needed.
+        flags = (GLOBAL_FLAGS if self.use_global else []) + list(self.flags)
+        prefix = "sudo -n " if self.requires_root() else ""
+        return f"{prefix}nmap {' '.join(flags)} -iL <targets> -oA <out>"
 
     def build(self, module_dir, domains):
         # Targets/exclusions come straight from the scan scope, not `domains`
@@ -393,19 +446,18 @@ class NmapFastModule(NmapBase):
 
 class NmapTcp1000Module(NmapBase):
     name = "nmap-tcp-1000"
-    flags = ["-sS", "--top-ports", "1000", "--open", "-sV", "-sC", "-Pn", "-T4"]
+    flags = ["-sS", "--top-ports", "1000", "--open", "-Pn", "-T4"]
 
 
 class NmapTcpAllModule(NmapBase):
     name = "nmap-tcp-all"
-    flags = ["-sS", "-p-", "--open", "--defeat-rst-ratelimit",
-             "-sV", "-sC", "-Pn", "-T4"]
+    flags = ["-sS", "-p-", "--open", "--defeat-rst-ratelimit", "-Pn", "-T4"]
 
 
 class NmapUdp200Module(NmapBase):
     name = "nmap-udp-200"
     flags = ["-sU", "--top-ports", "200", "--open", "--defeat-rst-ratelimit",
-             "-sV", "-sC", "-Pn", "-T4"]
+             "-Pn", "-T4"]
 
 
 class NmapUdpSelectModule(NmapBase):
@@ -416,7 +468,40 @@ class NmapUdpSelectModule(NmapBase):
     flags = ["-sU",
              "-p", "U:25,53,67-69,111,123,135,137-139,161-162,177,445,500,"
                    "514,520,623,631,998,1194,1434,1701,1900,4500,5353",
-             "--open", "--defeat-rst-ratelimit", "-sV", "-sC", "-Pn", "-T4"]
+             "--open", "--defeat-rst-ratelimit", "-Pn", "-T4"]
+
+
+class NmapTcpKnownSvcModule(NmapBase):
+    """Vuln-phase -sV/-sC enrichment over the TCP ports earlier scan-phase
+    modes already found open (read from scancat.db). Splitting service/script
+    detection out of the scan phase keeps port discovery fast; this touches only
+    the handful of known-open ports. No raw scan type (so no root needed): nmap
+    picks a connect scan unprivileged, a SYN scan when run as root."""
+    name = "nmap-tcp-known-sVC"
+    module_class = "vuln"
+    flags = ["-sV", "-sC", "-Pn", "-T4"]
+
+    def build(self, module_dir, domains):
+        store = SubfolderStore(module_dir.parent / "scancat.db")
+        ips, ports = store.open_tcp_targets()
+        if not ips:
+            self.notice("[!] no open TCP ports in scancat.db; "
+                        "run a scan-phase nmap module first")
+            return []
+
+        targets_file = module_dir / f"{self.name}.targets"
+        targets_file.write_text("\n".join(ips) + "\n")
+
+        argv = self.launcher() + ["nmap"] + self.nmap_flags()
+        argv += ["-p", ",".join(str(p) for p in ports)]
+        argv += ["-iL", str(targets_file)]
+        argv += ["-oA", str(module_dir / self.name)]
+        return [Command(argv)]
+
+    def command_preview(self, proj):
+        flags = GLOBAL_FLAGS + list(self.flags)
+        return (f"nmap {' '.join(flags)} -p <open-ports> "
+                "-iL <open-port IPs from scancat.db> -oA <out>")
 
 
 class NmapCustomModule(NmapBase):
@@ -437,3 +522,13 @@ class NmapCustomModule(NmapBase):
             self.notice("[!] no custom nmap flags set")
             return []
         return super().build(module_dir, domains)
+
+    def command_preview(self, proj):
+        raw = (getattr(proj, "custom_scan_flags", "") or "").strip()
+        if not raw:
+            return "nmap <custom flags - set when selected> -iL <targets> -oA <out>"
+        try:
+            prefix = "sudo -n " if needs_root(shlex.split(raw)) else ""
+        except ValueError:
+            prefix = ""
+        return f"{prefix}nmap {raw} -iL <targets> -oA <out>"

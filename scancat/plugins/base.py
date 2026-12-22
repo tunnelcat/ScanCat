@@ -176,6 +176,14 @@ class BaseModule:
         subclasses."""
         raise NotImplementedError
 
+    def command_preview(self, proj):
+        """One-line preview of the command this module runs, shown next to its
+        name in the selection menu so you can see the flags before committing.
+        Placeholders (<targets>, <domain>, ...) stand in for inputs resolved at
+        run time. Mirrors build(); returns None when there's nothing fixed to
+        show. Override in subclasses."""
+        return None
+
     debug = False            # --debug: show every line, unfiltered
     _display = None
     _key = None

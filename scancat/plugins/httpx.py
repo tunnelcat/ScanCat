@@ -87,6 +87,10 @@ class HttpxModule(BaseModule):
                 "-o", str(out_file), "-oa"]
         return [Command(argv)]
 
+    def command_preview(self, proj):
+        return ("httpx -l <host:port candidates from scancat.db> -silent -nc "
+                "-o urlTargets-out -oa")
+
     def adapt(self, module_dir):
         # -oa writes the json sibling next to the plain url list. It's JSONL
         # (one object per line); each is a web endpoint.

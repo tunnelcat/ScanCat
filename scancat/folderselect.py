@@ -136,8 +136,16 @@ def select_modules(proj, modules=None, attr="enabled_modules"):
     disabled = disabled_modules()
     default_enabled = getattr(proj, attr) or \
         [m.name for m in modules if m.name not in disabled]
-    choices = [questionary.Choice(m.name, checked=(m.name in default_enabled))
-               for m in modules]
+    # Label each module with the command it will run, so the flags are visible
+    # before picking. The value stays the bare name, so the returned selection
+    # is unchanged. Names are padded into a column to keep the previews aligned.
+    width = max((len(m.name) for m in modules), default=0)
+    choices = []
+    for m in modules:
+        preview = m().command_preview(proj)
+        title = f"{m.name.ljust(width)}  {preview}" if preview else m.name
+        choices.append(questionary.Choice(
+            title, value=m.name, checked=(m.name in default_enabled)))
     enabled = checkbox("Select modules to run:", choices) or []
 
     setattr(proj, attr, enabled)

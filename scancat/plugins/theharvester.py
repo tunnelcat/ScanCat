@@ -38,6 +38,10 @@ class TheHarvesterModule(BaseModule):
             commands.append(Command(argv))
         return commands
 
+    def command_preview(self, proj):
+        return (f"theHarvester -q -d <domain> -b {SOURCES} "
+                "-f theHarvester-<domain>  (once per in-scope domain)")
+
     def emit(self, line):
         # Pass theHarvester's own notification markers straight onto ours:
         # [*] -> info, [!] -> warning, [-] -> error. Result values (hosts/ips/

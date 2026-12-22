@@ -9,7 +9,8 @@ from .plugins.theharvester import TheHarvesterModule
 from .plugins.dnsx import DnsxModule
 from .plugins.nmap import (
     NmapPingModule, NmapFastModule, NmapTcp1000Module, NmapTcpAllModule,
-    NmapUdp200Module, NmapUdpSelectModule, NmapCustomModule)
+    NmapUdp200Module, NmapUdpSelectModule, NmapTcpKnownSvcModule,
+    NmapCustomModule)
 from .plugins.httpx import HttpxModule
 from .plugins.nuclei import NucleiWebModule, NucleiNetModule
 
@@ -27,5 +28,7 @@ SCAN_MODULES = [
     NmapCustomModule,
 ]
 
-# Vuln: httpx discovers live web URLs, then the nuclei scans run.
-VULN_MODULES = [HttpxModule, NucleiWebModule, NucleiNetModule]
+# Vuln: nmap -sV/-sC enriches the known-open ports, httpx discovers live web
+# URLs, then the nuclei scans run.
+VULN_MODULES = [NmapTcpKnownSvcModule, HttpxModule, NucleiWebModule,
+                NucleiNetModule]
