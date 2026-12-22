@@ -185,6 +185,8 @@ class BaseModule:
         return None
 
     debug = False            # --debug: show every line, unfiltered
+    incremental = False      # ingest_stream upserts during the run, not at end
+    _ingest_complete = False # set by ingest_stream once it drains cleanly
     _display = None
     _key = None
     _mlog = None
@@ -256,6 +258,26 @@ class BaseModule:
         display.log(key, f"[*] Upserted {count} records into scancat.db")
         mlog.write(f"[*] Upserted {count} records into scancat.db")
 
+    async def ingest_stream(self, module_dir, proc, store, lock, key, display,
+                            mlog):
+        """Optional per-record ingest that runs *alongside* the tool while it
+        works, so results are persisted as they're produced and survive an
+        interruption. The default does nothing (batch modules persist once at
+        the end via _persist); modules set incremental=True and override this.
+        Launched as its own task when the process starts and awaited when it
+        ends (see run())."""
+        return
+
+    async def _finish_ingest(self, task):
+        """Wait for the concurrent ingest task to drain its final records,
+        bounded so a stuck parse can't wedge the run."""
+        try:
+            await asyncio.wait_for(task, timeout=30)
+        except asyncio.TimeoutError:
+            pass
+        except Exception:
+            pass
+
     async def run(self, key, display, proj, sub, lock):
         if self.binary and shutil.which(self.binary) is None:
             display.missing(key)
@@ -319,6 +341,10 @@ class BaseModule:
                     return
 
                 display.procs[key] = proc
+                # Persist results as they're produced (incremental modules
+                # override ingest_stream; others get an instant no-op task).
+                ingest = asyncio.create_task(self.ingest_stream(
+                    module_dir, proc, store, lock, key, display, mlog))
                 try:
                     async for raw in proc.stdout:
                         line = raw.decode(errors="replace").rstrip("\n")
@@ -329,6 +355,7 @@ class BaseModule:
                         if tee:
                             tee.write(line + "\n")
                     await proc.wait()
+                    await self._finish_ingest(ingest)   # drain the last records
                     if proc.returncode:
                         # Keep going: with several commands (e.g. theHarvester
                         # per domain) one failing shouldn't skip the rest, and
@@ -355,24 +382,33 @@ class BaseModule:
                     except asyncio.TimeoutError:
                         proc.kill()
                         await proc.wait()
+                    await self._finish_ingest(ingest)   # flush completed hosts
                     mlog.write("[!] cancelled")
                     display.log(key, "[!] cancelled")
                     display.cancelled(key)
                     # Salvage whatever the tool wrote before it was stopped.
-                    try:
-                        await self._persist(module_dir, store, lock, key,
-                                            display, mlog)
-                    except Exception:
-                        pass
+                    # Incremental modules already upserted each completed record
+                    # live; only fall back to a full parse if that didn't finish
+                    # cleanly (e.g. a malformed partial file).
+                    if not (self.incremental and self._ingest_complete):
+                        try:
+                            await self._persist(module_dir, store, lock, key,
+                                                display, mlog)
+                        except Exception:
+                            pass
                     raise
                 finally:
+                    if not ingest.done():
+                        ingest.cancel()
                     display.procs.pop(key, None)
                     if tee:
                         tee.close()
 
             # Adapter: normalize raw output, then upsert into the subfolder
             # datastore. The lock serializes writes to the shared scancat.db.
-            await self._persist(module_dir, store, lock, key, display, mlog)
+            # Incremental modules already did this host-by-host during the run.
+            if not (self.incremental and self._ingest_complete):
+                await self._persist(module_dir, store, lock, key, display, mlog)
             if failed:
                 display.failed(key)
             else:

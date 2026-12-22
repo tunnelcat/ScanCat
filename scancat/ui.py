@@ -158,10 +158,15 @@ class LiveDisplay:
 
     def _visible_logs(self):
         """The log lines the output pane shows: every module's, or only the
-        focused module's in status view."""
-        if self.focus is not None:
-            return [e for e in self.logs if (e[0], e[1]) == self.focus]
-        return list(self.logs)
+        focused module's in status view. Snapshots the deque with list() first
+        (atomic under the GIL); filtering with a Python comprehension straight
+        over the live deque can raise 'deque mutated during iteration' when the
+        event loop appends while Rich's refresh thread renders."""
+        focus = self.focus
+        snapshot = list(self.logs)
+        if focus is not None:
+            return [e for e in snapshot if (e[0], e[1]) == focus]
+        return snapshot
 
     def cursor_up(self, n=1):
         if self.control:

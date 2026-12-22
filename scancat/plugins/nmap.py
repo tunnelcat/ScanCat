@@ -24,6 +24,7 @@ adapt() parses each mode's own <mode>.xml into ports + NSE scripts (and the
 hosts/ips/resolutions the addresses imply, plus any -O/-A OS match), which the
 store upserts like any other module output.
 """
+import asyncio
 import ipaddress
 import json
 import os
@@ -32,7 +33,7 @@ import shlex
 import subprocess
 import xml.etree.ElementTree as ET
 
-from .base import BaseModule, Command, normalize_host
+from .base import BaseModule, Command, dedup_records, normalize_host
 from ..store import SubfolderStore
 
 # Applied to every preset mode; the custom mode overrides them with its own.
@@ -269,6 +270,7 @@ class NmapBase(BaseModule):
     flags = []               # per-mode nmap flags
     use_global = True        # prepend GLOBAL_FLAGS (custom mode sets its own)
     show_host_up = False     # only the ping mode reports host-up in the TUI
+    incremental = True       # upsert per host via ingest_stream, not at the end
 
     # --resolve-all noise is hidden; nmap's own error/warning lines are tagged.
     # Patterns are anchored to how nmap actually reports these, so they can't
@@ -370,76 +372,161 @@ class NmapBase(BaseModule):
             return f"[+] {host} is up" + (f" ({reason})" if reason else "")
         return None
 
+    @staticmethod
+    def _host_records(host):
+        """Intermediate records for a single <host> element (the schema
+        store.upsert expects). Returns empty lists when the host has no usable
+        address. Shared by adapt() (whole file) and the incremental ingest
+        (one host at a time), so both stay in step."""
+        rec = {"hosts": [], "ips": [], "dns": [], "ports": [], "scripts": []}
+        addr = version = None
+        for a in host.findall("address"):
+            if a.get("addrtype") in ("ipv4", "ipv6"):
+                addr = a.get("addr")
+                version = 4 if a.get("addrtype") == "ipv4" else 6
+                break
+        if not addr:
+            return rec
+
+        os_name = os_acc = os_cpe = None
+        osmatch = host.find("os/osmatch")
+        if osmatch is not None:
+            os_name = osmatch.get("name")
+            os_acc = _int(osmatch.get("accuracy"))
+            cpes = [c.text for c in osmatch.findall("osclass/cpe") if c.text]
+            os_cpe = json.dumps(cpes) if cpes else None
+        rec["ips"].append({"address": addr, "version": version,
+                           "os_name": os_name, "os_accuracy": os_acc,
+                           "os_cpe": os_cpe})
+
+        # Each hostname nmap resolved to this address is a host + resolution.
+        for hn in host.findall("hostnames/hostname"):
+            name = normalize_host(hn.get("name"))
+            if name:
+                rec["hosts"].append({"name": name})
+                rec["dns"].append({"host": name, "value": addr,
+                                   "type": "A" if version == 4 else "AAAA"})
+
+        for port in host.findall("ports/port"):
+            portid = _int(port.get("portid"))
+            if portid is None:
+                continue
+            proto = port.get("protocol")
+            st = port.find("state")
+            svc = port.find("service")
+            cpes = [c.text for c in svc.findall("cpe")] if svc is not None else []
+            rec["ports"].append({
+                "ip": addr, "proto": proto, "port": portid,
+                "state": st.get("state") if st is not None else None,
+                "reason": st.get("reason") if st is not None else None,
+                "service": svc.get("name") if svc is not None else None,
+                "product": svc.get("product") if svc is not None else None,
+                "version": svc.get("version") if svc is not None else None,
+                "extrainfo": svc.get("extrainfo") if svc is not None else None,
+                "tunnel": svc.get("tunnel") if svc is not None else None,
+                "cpe": json.dumps(cpes) if cpes else None,
+                "conf": _int(svc.get("conf")) if svc is not None else None,
+            })
+            for s in port.findall("script"):
+                rec["scripts"].append({"ip": addr, "proto": proto, "port": portid,
+                                       "script_id": s.get("id"),
+                                       "output": s.get("output"),
+                                       "data": _script_data(s)})
+
+        for s in host.findall("hostscript/script"):
+            rec["scripts"].append({"ip": addr, "proto": None, "port": None,
+                                   "script_id": s.get("id"),
+                                   "output": s.get("output"),
+                                   "data": _script_data(s)})
+        return rec
+
     def adapt(self, module_dir):
         # Parse only this mode's own XML (the nmap/ dir holds every mode's),
-        # salvaging partial output if the scan was interrupted.
+        # salvaging partial output if the scan was interrupted. Used as the
+        # final/recovery sweep; the live path is ingest_stream (per host).
         root = _parse_nmap_xml(module_dir / f"{self.name}.xml")
         if root is None:
             return {}
-
-        hosts, ips, dns, ports, scripts = [], [], [], [], []
+        agg = {"hosts": [], "ips": [], "dns": [], "ports": [], "scripts": []}
         for host in root.findall("host"):
-            addr = version = None
-            for a in host.findall("address"):
-                if a.get("addrtype") in ("ipv4", "ipv6"):
-                    addr = a.get("addr")
-                    version = 4 if a.get("addrtype") == "ipv4" else 6
-                    break
-            if not addr:
-                continue
+            for k, rows in self._host_records(host).items():
+                agg[k].extend(rows)
+        return agg
 
-            os_name = os_acc = os_cpe = None
-            osmatch = host.find("os/osmatch")
-            if osmatch is not None:
-                os_name = osmatch.get("name")
-                os_acc = _int(osmatch.get("accuracy"))
-                cpes = [c.text for c in osmatch.findall("osclass/cpe") if c.text]
-                os_cpe = json.dumps(cpes) if cpes else None
-            ips.append({"address": addr, "version": version, "os_name": os_name,
-                        "os_accuracy": os_acc, "os_cpe": os_cpe})
+    async def ingest_stream(self, module_dir, proc, store, lock, key, display,
+                            mlog):
+        """Upsert each host the moment nmap finishes writing its <host> block,
+        rather than parsing the whole file at the end. nmap appends each block
+        to <mode>.xml as the host completes (-oA); an incremental pull parser
+        tails the growing file and commits every completed host on its own
+        (store.upsert commits per call). So an interrupted scan - even a hard
+        kill - keeps every host finished before it stopped.
 
-            # Each hostname nmap resolved to this address is a host + resolution.
-            for hn in host.findall("hostnames/hostname"):
-                name = normalize_host(hn.get("name"))
-                if name:
-                    hosts.append({"name": name})
-                    dns.append({"host": name, "value": addr,
-                                "type": "A" if version == 4 else "AAAA"})
+        Sets self._ingest_complete when it has drained cleanly to the end, so
+        run() knows it can skip the final full-file upsert."""
+        xml_path = module_dir / f"{self.name}.xml"
+        parser = ET.XMLPullParser(events=("start", "end"))
+        root = None
+        pos = 0
+        total = 0
+        broken = False
 
-            for port in host.findall("ports/port"):
-                portid = _int(port.get("portid"))
-                if portid is None:
+        async def drain():
+            nonlocal pos, root, total, broken
+            if broken or not xml_path.exists():
+                return
+            with open(xml_path, "rb") as fh:
+                fh.seek(pos)
+                data = fh.read()
+                pos = fh.tell()
+            if not data:
+                return
+            try:
+                parser.feed(data)
+            except ET.ParseError:
+                # A malformed feed leaves the parser unusable; stop here and let
+                # run()'s final adapt() (which salvages partial XML) recover.
+                broken = True
+                return
+            for event, elem in parser.read_events():
+                if event == "start":
+                    if root is None:
+                        root = elem      # <nmaprun>, so finished hosts can be
+                    continue             #   detached to keep memory flat
+                if elem.tag != "host":
                     continue
-                proto = port.get("protocol")
-                st = port.find("state")
-                svc = port.find("service")
-                cpes = [c.text for c in svc.findall("cpe")] if svc is not None else []
-                ports.append({
-                    "ip": addr, "proto": proto, "port": portid,
-                    "state": st.get("state") if st is not None else None,
-                    "reason": st.get("reason") if st is not None else None,
-                    "service": svc.get("name") if svc is not None else None,
-                    "product": svc.get("product") if svc is not None else None,
-                    "version": svc.get("version") if svc is not None else None,
-                    "extrainfo": svc.get("extrainfo") if svc is not None else None,
-                    "tunnel": svc.get("tunnel") if svc is not None else None,
-                    "cpe": json.dumps(cpes) if cpes else None,
-                    "conf": _int(svc.get("conf")) if svc is not None else None,
-                })
-                for s in port.findall("script"):
-                    scripts.append({"ip": addr, "proto": proto, "port": portid,
-                                    "script_id": s.get("id"),
-                                    "output": s.get("output"),
-                                    "data": _script_data(s)})
+                records = self._host_records(elem)
+                if any(records.values()):
+                    records = dedup_records(records)
+                    async with lock:
+                        store.init()
+                        total += store.upsert(records, tool=self.name)
+                elem.clear()
+                if root is not None:
+                    try:
+                        root.remove(elem)
+                    except ValueError:
+                        pass
 
-            for s in host.findall("hostscript/script"):
-                scripts.append({"ip": addr, "proto": None, "port": None,
-                                "script_id": s.get("id"),
-                                "output": s.get("output"),
-                                "data": _script_data(s)})
-
-        return {"hosts": hosts, "ips": ips, "dns": dns,
-                "ports": ports, "scripts": scripts}
+        try:
+            while True:
+                await drain()
+                if broken:
+                    break            # hand off to run()'s full-parse fallback
+                if proc.returncode is not None:
+                    await drain()        # final flush after nmap exited
+                    break
+                await asyncio.sleep(1.0)
+        finally:
+            # Always report what we managed to persist, even if we're unwinding.
+            if total:
+                msg = f"[*] Upserted {total} records into scancat.db (live)"
+                display.log(key, msg)
+                mlog.write(msg)
+        # Only reached on a clean exit (not on an exception or cancellation, and
+        # not when the parser broke): tells run() it can skip the final parse.
+        if not broken:
+            self._ingest_complete = True
 
 
 class NmapPingModule(NmapBase):
