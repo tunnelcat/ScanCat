@@ -40,6 +40,7 @@ class LiveDisplay:
         # pending confirmation: None | "stop" | "quit" | "restart" | "cancel"
         self.confirm = None
         self.control = False     # module control mode (navigate/select modules)
+        self.focus = None        # status view: key of the one module to show, or None
         self.cursor = 0          # highlighted module index in control mode
         self.selected = set()    # keys checkbox-selected in control mode
         self.output_only = False # hide statuses so output fills the width
@@ -133,7 +134,7 @@ class LiveDisplay:
     # module control mode -------------------------------------------------
     def enter_control(self):
         if (self.order and not self.selecting and not self.output_only
-                and self.confirm is None):
+                and self.focus is None and self.confirm is None):
             self.control = True
             self.cursor = min(self.cursor, len(self.order) - 1)
             self.selected = set()
@@ -141,6 +142,26 @@ class LiveDisplay:
     def exit_control(self):
         self.control = False
         self.selected = set()
+
+    # status view: zoom into one module's live output ("view inside") -------
+    def enter_focus(self, key):
+        """Show just this module's output, full width, pinned to the live tail.
+        Leaves control mode; Esc (exit_focus) returns to the grid."""
+        self.focus = key
+        self.control = False
+        self.selected = set()
+        self.scroll = 0
+
+    def exit_focus(self):
+        self.focus = None
+        self.scroll = 0
+
+    def _visible_logs(self):
+        """The log lines the output pane shows: every module's, or only the
+        focused module's in status view."""
+        if self.focus is not None:
+            return [e for e in self.logs if (e[0], e[1]) == self.focus]
+        return list(self.logs)
 
     def cursor_up(self, n=1):
         if self.control:
@@ -172,7 +193,8 @@ class LiveDisplay:
         self.logs.append((sub, module, line))
         # If the user has scrolled back, keep the viewport pinned to the same
         # lines instead of letting new output shove it around (like less/htop).
-        if self.scroll > 0:
+        # In status view only the focused module's lines move its viewport.
+        if self.scroll > 0 and (self.focus is None or key == self.focus):
             self.scroll += 1
 
     # scrolling / selection ----------------------------------------------
@@ -234,6 +256,8 @@ class LiveDisplay:
 
     def begin_selection(self):
         """Enter copy-selection mode with the current visible window selected."""
+        if self.focus is not None:
+            return                      # no copy-select inside the status view
         n = len(self.logs)
         if n == 0:
             self.copied_at = time.monotonic()   # flash "nothing to copy"
@@ -265,7 +289,7 @@ class LiveDisplay:
         # normal terminal drag-select grabs only output text, not the left
         # pane. Toggle back to restore the split view. Disabled in control
         # mode, which needs the statuses pane visible.
-        if not self.control:
+        if not self.control and self.focus is None:
             self.output_only = not self.output_only
 
     # rendering -----------------------------------------------------------
@@ -337,20 +361,33 @@ class LiveDisplay:
             rows.append(line)
         return Text("\n").join(rows) if rows else Text()
 
+    def _focus_title(self):
+        """Column header for the status view: the focused module, its state and
+        runtime (so 'status' means something for any tool, not just nmap)."""
+        t = self.tasks.get(self.focus)
+        if t is None:
+            return "STATUS"
+        state = t["state"].upper()
+        if self.focus in self.paused:
+            state = "PAUSED"
+        return f"STATUS  {t['label']}  {state} [{self._runtime(t)}]"
+
     def _output_pane(self, height):
         """A `height`-tall window into the log. Shows the tail
         (top-anchored: lines fill from the top down, bottom-padded with
         blanks); when scrolled back it shows an older slice. self.scroll is
         clamped to the valid range."""
-        total = len(self.logs)
+        items = self._visible_logs()
+        total = len(items)
         self.scroll = max(0, min(self.scroll, max(0, total - height)))
         end = total - self.scroll
         start = max(0, end - height)
-        recent = list(self.logs)[start:end]
+        recent = items[start:end]
         rows = []
         for offset, (sub, module, line) in enumerate(recent):
             idx = start + offset
-            if self.selecting and self.sel_top <= idx <= self.sel_bot:
+            if (self.selecting and self.focus is None
+                    and self.sel_top <= idx <= self.sel_bot):
                 # Selected lines render as a solid highlight bar (reverse
                 # video) so the range is unmistakable across themes.
                 rows.append(Text(f"[{sub}][{module}] {line}", style="reverse"))
@@ -385,6 +422,18 @@ class LiveDisplay:
             return Text(f"Cancel {n} module(s)?   y = confirm    Esc/n = back",
                        style="bold red")
 
+        # Status view: watching one module's output. Scroll + back + exit.
+        if self.focus is not None:
+            f = Text(no_wrap=True, overflow="ellipsis")
+            f.append("STATUS  ", style="bold reverse")
+            f.append("↑/↓ j/k PgUp/PgDn Home/End", style="bold")
+            f.append(" scroll   ", style="grey50")
+            f.append("Esc", style="bold")
+            f.append(" back   ", style="grey50")
+            f.append("Ctrl+C", style="bold")
+            f.append(" exit", style="grey50")
+            return f
+
         # Module control mode: navigate/select modules and act on them.
         if self.control:
             m = Text(no_wrap=True, overflow="ellipsis")
@@ -401,6 +450,8 @@ class LiveDisplay:
             m.append(" cancel   ", style="grey50")
             m.append("p", style="bold")
             m.append(" pause   ", style="grey50")
+            m.append("s", style="bold")
+            m.append(" status   ", style="grey50")
             m.append("Esc/m", style="bold")
             m.append(" cancel   ", style="grey50")
             m.append(f"({len(self.selected)} selected)", style="cyan")
@@ -478,7 +529,12 @@ class LiveDisplay:
         # bottom-anchored and the frame height stays constant; long lines
         # are truncated with an ellipsis rather than wrapping.
         output = self._output_pane(height)
-        if self.output_only:
+        if self.focus is not None:
+            # Status view: one module's live output, full width.
+            panes.add_column(self._focus_title(), ratio=1, vertical="top",
+                            no_wrap=True, overflow="ellipsis")
+            panes.add_row(output)
+        elif self.output_only:
             # Single full-width column: a plain line-select copies only output.
             panes.add_column("OUTPUT", ratio=1, vertical="top",
                             no_wrap=True, overflow="ellipsis")

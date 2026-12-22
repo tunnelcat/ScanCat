@@ -111,6 +111,8 @@ def _install_key_reader(loop, display, handlers):
         (b"r", handlers["restart"]),
         (b"c", handlers["cancel_modules"]),
         (b"p", handlers["pause"]),
+        (b"s", handlers["status"]),
+        (b"S", handlers["status"]),
         (b"i", handlers["invert"]),
         # j/k mirror the down/up arrows: scroll output, extend a copy
         # selection, or move the module cursor depending on the active mode.
@@ -411,11 +413,21 @@ async def run_modules(proj, scope, modules, enabled_modules=None, debug=False):
             def confirm_no():
                 display.confirm = None
 
+            def focus_status():
+                # Module control 's': zoom into the highlighted module's output
+                # (status view). nmap prints periodic progress there via
+                # --stats-every; for other tools it's just that module's stream.
+                if (display.control and display.confirm is None
+                        and display.order):
+                    display.enter_focus(display.order[display.cursor])
+
             def on_escape():
-                # Esc backs out of the innermost thing: confirm, then control
-                # mode, then a copy selection.
+                # Esc backs out of the innermost thing: confirm, then the status
+                # view, then control mode, then a copy selection.
                 if display.confirm:
                     display.confirm = None
+                elif display.focus is not None:
+                    display.exit_focus()
                 elif display.control:
                     display.exit_control()
                 elif display.selecting:
@@ -442,6 +454,7 @@ async def run_modules(proj, scope, modules, enabled_modules=None, debug=False):
                 "restart": ask_restart,
                 "cancel_modules": ask_cancel_modules,
                 "pause": do_pause,
+                "status": focus_status,
                 "invert": display.invert_selection,
             }
             loop.add_signal_handler(signal.SIGINT, ask_quit)

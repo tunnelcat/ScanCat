@@ -37,7 +37,11 @@ from ..store import SubfolderStore
 
 # Applied to every preset mode; the custom mode overrides them with its own.
 # --min-rate floors the send rate so scans don't crawl on slow targets.
-GLOBAL_FLAGS = ["-vv", "--resolve-all", "--unique", "--min-rate", "5000"]
+# --stats-every makes nmap print a periodic progress line (% done + ETC) to
+# stdout, so the status/focus view can show live progress without the
+# interactive keypress (which nmap only reads from /dev/tty, not our pipe).
+GLOBAL_FLAGS = ["-vv", "--resolve-all", "--unique", "--min-rate", "5000",
+                "--stats-every", "10s"]
 
 # An nmap that doesn't know an option rejects it and exits before scanning
 # anything, so a mode's flags are checked against the installed binary first
@@ -336,6 +340,11 @@ class NmapBase(BaseModule):
         ping mode only, host-up results. Noise and failures are handled by the
         HIDE/ERROR/WARN buckets before this runs; the full output still lands
         in <mode>.log regardless."""
+        # Periodic progress from --stats-every ("Stats: ... elapsed ..." and
+        # "<Scan> Timing: About X% done; ETC: ..."). Surfaced so the status
+        # view can show how far along a scan is; tagged [*] like other info.
+        if line.lstrip().startswith("Stats:") or "% done" in line:
+            return f"[*] {line.strip()}"
         m = _RE_PORT.search(line)
         if m:
             port, proto, host = m.groups()
